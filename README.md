@@ -1,6 +1,13 @@
-# Extreme Rally Navigator v1.1.0
+# Extreme Rally Navigator v1.1.1
 
-Preview branch based directly on the proven v1.0.6 GPS production build. The rally navigation engine remains intact and an offline Recce Recorder is added as a separate workflow.
+Production build based directly on the proven v1.1.0 Recce Recorder release.
+
+## v1.1.1 Turn-call correction
+
+- Recovers locally defined corners when a valid turn sits beside sparse GPX geometry.
+- Keeps the sparse-corner safeguard generic; it is not tied to a named waypoint or test route.
+- Shows the true upcoming turn in `NEXT` while the main panel still says `CONTINUE`.
+- Switches `NEXT` to the following turn only after the upcoming call becomes active in the main panel.
 
 ## v1.1.0 Recce Recorder
 
@@ -71,7 +78,7 @@ Optional columns: `label`, `note`, `kind`, `heading`. Valid kinds are `START`, `
 5. Commit once and let Vercel deploy.
 6. Confirm the Vercel build ends with `Compiled successfully` and `Finished TypeScript`.
 7. Open the deployed URL online once, close every older installed PWA/tab, then reopen it. This lets the new service worker cache the v1 shell.
-8. The header must show `V1.1.0` before testing. Exported logs also record build `2026.11.21.1`.
+8. The header must show `V1.1.1` before testing. Exported logs also record build `2026.11.30.1`.
 
 Do not mix v0.11 files with this source tree. There is only one `navigator-app.tsx`, under `app/`.
 

@@ -36,6 +36,26 @@ export function turnLeadDistance(turn: TurnCall, speedKph = 0) {
   return Math.max(severityLead, (Math.max(0, speedKph) / 3.6) * 8);
 }
 
+export function selectNextPanelTurn(
+  upcomingTurn: TurnCall | undefined,
+  followingTurn: TurnCall | undefined,
+  mainTurnActive: boolean,
+  routeDistance: number,
+) {
+  const turn = mainTurnActive ? followingTurn : upcomingTurn;
+  if (!turn) {
+    return { turn: undefined, distance: undefined, relativeToUpcoming: false };
+  }
+  const relativeToUpcoming = mainTurnActive && Boolean(upcomingTurn);
+  return {
+    turn,
+    distance: relativeToUpcoming && upcomingTurn
+      ? turn.distance - upcomingTurn.distance
+      : turn.distance - routeDistance,
+    relativeToUpcoming,
+  };
+}
+
 type Candidate = Omit<TurnCall, "id" | "confidence"> & {
   startDistance: number;
   endDistance: number;
@@ -82,7 +102,18 @@ export function buildTurnCalls(route: RouteRecord): TurnCall[] {
     const after = points[index + 1];
     const approachGap = centre.distance - before.distance;
     const exitGap = after.distance - centre.distance;
-    if (Math.max(approachGap, exitGap) <= 140 || Math.min(approachGap, exitGap) < 4) continue;
+    if (Math.min(approachGap, exitGap) < 4) continue;
+    const priorGap = index > 1 && connectedSegment(points, index - 2)
+      ? before.distance - points[index - 2].distance
+      : 0;
+    const followingGap = index + 2 < points.length && connectedSegment(points, index + 1)
+      ? points[index + 2].distance - after.distance
+      : 0;
+    const immediateSparse = Math.max(approachGap, exitGap) > 140;
+    const locallyDefinedCornerBesideGap =
+      Math.max(approachGap, exitGap) <= 80 &&
+      Math.max(priorGap, followingGap) > 140;
+    if (!immediateSparse && !locallyDefinedCornerBesideGap) continue;
     const signed = signedAngle(bearing(before, centre), bearing(centre, after));
     const angle = Math.abs(signed);
     if (angle < 35) continue;
@@ -93,7 +124,7 @@ export function buildTurnCalls(route: RouteRecord): TurnCall[] {
       severity: severity(angle),
       angle,
       source: "SPARSE_VERTEX",
-      confidence: "LOW",
+      confidence: locallyDefinedCornerBesideGap ? "MEDIUM" : "LOW",
       startDistance: centre.distance,
       endDistance: centre.distance,
     });
