@@ -9,6 +9,7 @@ import {
   type ChangeEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import RecceRecorder from "./recce-recorder";
 import {
   advanceNavigation,
   buildNavigationEvents,
@@ -32,6 +33,7 @@ import {
   reverseRoute,
 } from "./core/gpx";
 import { RouteMatcher } from "./core/matcher";
+import { MotionFilter, type MotionResult } from "./core/motion";
 import {
   appendRunFix,
   createRun,
@@ -63,8 +65,8 @@ import type {
   ZoneDefinition,
 } from "./core/types";
 
-const APP_VERSION = "1.0.5";
-const BUILD_ID = "2026.10.06.4";
+const APP_VERSION = "1.1.0";
+const BUILD_ID = "2026.11.21.1";
 const SELECTED_ROUTE_KEY = "xr-v1-selected-route";
 const END_HOLD_MS = 1_000;
 
@@ -169,17 +171,24 @@ function RoutePreview({ route, stage }: { route: RouteRecord; stage: StageProfil
     18 + ((point.lon - minLon) / (maxLon - minLon || 1)) * 564,
     258 - ((point.lat - minLat) / (maxLat - minLat || 1)) * 232,
   ];
-  const path = points
-    .map((point, index) => `${index ? "L" : "M"}${xy(point).join(",")}`)
-    .join(" ");
+  const paths: string[] = [];
+  let currentPath = "";
+  points.forEach((point, index) => {
+    const beginsSegment =
+      index === 0 ||
+      (points[index - 1].segment ?? 0) !== (point.segment ?? 0);
+    if (beginsSegment && currentPath) paths.push(currentPath);
+    currentPath = `${beginsSegment ? "M" : `${currentPath} L`}${xy(point).join(",")}`;
+  });
+  if (currentPath) paths.push(currentPath);
   const start = xy(pointAtDistance(points, stage.startRouteKm * 1_000));
   const finish = stage.finishRouteKm !== undefined
     ? xy(pointAtDistance(points, stage.finishRouteKm * 1_000))
     : undefined;
   return (
     <svg className="route-map" viewBox="0 0 600 276" aria-label="Route preview">
-      <path className="route-map-shadow" d={path} />
-      <path className="route-map-line" d={path} />
+      {paths.map((path, index) => <path key={`shadow-${index}`} className="route-map-shadow" d={path} />)}
+      {paths.map((path, index) => <path key={`line-${index}`} className="route-map-line" d={path} />)}
       <circle className="route-map-start" cx={start[0]} cy={start[1]} r="7" />
       {finish && <circle className="route-map-finish" cx={finish[0]} cy={finish[1]} r="7" />}
     </svg>
@@ -221,6 +230,7 @@ export default function NavigatorApp() {
   const [zoneAnnouncement, setZoneAnnouncement] = useState<"DZ" | "FZ" | null>(null);
   const [runs, setRuns] = useState<RunMetadata[]>([]);
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
+  const [recceOpen, setRecceOpen] = useState(false);
 
   const gpxInputRef = useRef<HTMLInputElement>(null);
   const watchRef = useRef<number | null>(null);
@@ -228,6 +238,8 @@ export default function NavigatorApp() {
   const endHoldRef = useRef<number | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const matcherRef = useRef<RouteMatcher | null>(null);
+  const motionFilterRef = useRef(new MotionFilter());
+  const lastMatchRef = useRef<MatchResult>(emptyMatch);
   const sessionRef = useRef<ActiveSession | null>(null);
   const routeRef = useRef<RouteRecord | null>(null);
   const eventsRef = useRef<NavigationEvent[]>([]);
@@ -276,6 +288,10 @@ export default function NavigatorApp() {
   );
 
   const refreshRuns = useCallback(async () => setRuns(await listRuns()), []);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+  }, [recceOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -433,24 +449,29 @@ export default function NavigatorApp() {
     commitConfig(next);
   };
 
+  const importGpxText = async (text: string, fileName: string) => {
+    const route = await parseGpx(text, fileName);
+    const existing = routes.find((candidate) => candidate.contentHash === route.contentHash);
+    if (existing) {
+      setSelectedRouteId(existing.id);
+      setNotice(`${existing.name} was already loaded`);
+      return { id: existing.id, name: existing.name };
+    }
+    const config = defaultConfig(route);
+    await saveRouteAndConfig(route, config);
+    setRoutes((current) => [...current, route]);
+    setConfigs((current) => ({ ...current, [route.id]: config }));
+    setSelectedRouteId(route.id);
+    setNotice(`${route.name} loaded`);
+    return { id: route.id, name: route.name };
+  };
+
   const loadGpx = async (files: FileList | null) => {
     if (!files?.length || setupLocked) return;
     setSetupError("");
     for (const file of [...files]) {
       try {
-        const route = await parseGpx(await file.text(), file.name);
-        const existing = routes.find((candidate) => candidate.contentHash === route.contentHash);
-        if (existing) {
-          setSelectedRouteId(existing.id);
-          setNotice(`${existing.name} was already loaded`);
-          continue;
-        }
-        const config = defaultConfig(route);
-        await saveRouteAndConfig(route, config);
-        setRoutes((current) => [...current, route]);
-        setConfigs((current) => ({ ...current, [route.id]: config }));
-        setSelectedRouteId(route.id);
-        setNotice(`${route.name} loaded`);
+        await importGpxText(await file.text(), file.name);
       } catch (error) {
         setSetupError(`${file.name}: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -519,6 +540,7 @@ export default function NavigatorApp() {
     matchResult: MatchResult,
     nav: NavigationState,
     speedKph: number,
+    motion: MotionResult,
   ) => {
     const activeSession = sessionRef.current;
     const route = routeRef.current;
@@ -547,6 +569,12 @@ export default function NavigatorApp() {
       rawSpeedKph: fix.speedMps * 3.6,
       displaySpeedKph: speedKph,
       headingDeg: fix.heading,
+      motionState: motion.state,
+      fixDecision: motion.decision,
+      fixReason: motion.reason,
+      interFixGapMs: motion.interFixGapMs,
+      impliedSpeedKph: motion.impliedSpeedKph,
+      stationaryDurationMs: motion.stationaryDurationMs,
       matchStatus: matchResult.status,
       matchReason: matchResult.reason,
       routeDistanceM: matchResult.routeDistance,
@@ -617,17 +645,48 @@ export default function NavigatorApp() {
     const activeSession = sessionRef.current;
     const matcher = matcherRef.current;
     if (!activeSession || !matcher) return;
-    const matchResult = matcher.update(fix);
+    const motion = motionFilterRef.current.process(fix);
+    const processedFix = motion.fix;
+    const started = processedFix.timestamp >= activeSession.startTimestamp;
+
+    if (motion.decision === "REJECTED") {
+      const previousMatch = lastMatchRef.current;
+      const rejectedMatch: MatchResult = {
+        ...previousMatch,
+        status: "GPS_STALE",
+        reliable: false,
+        reason: motion.reason,
+      };
+      if (started) {
+        appendPersistentFix(
+          processedFix,
+          rejectedMatch,
+          { ...navigationRef.current, transitions: [] },
+          smoothedSpeedRef.current,
+          motion,
+        );
+      }
+      setMatch(rejectedMatch);
+      setGpsAccuracy(processedFix.accuracy);
+      setGpsStatus("ready");
+      return;
+    }
+
+    const matchResult = matcher.update(processedFix, {
+      holdProgress: motion.holdRouteProgress,
+    });
+    lastMatchRef.current = matchResult;
     const previous = previousRawFixRef.current;
-    const dt = previous ? clamp((fix.timestamp - previous.timestamp) / 1_000, 0.1, 5) : 1;
-    const displacement = previous ? haversine(previous, fix) : 0;
+    const dt = previous
+      ? clamp((processedFix.timestamp - previous.timestamp) / 1_000, 0.1, 5)
+      : 1;
     const boundedSpeedMps = previous
       ? clamp(
-          fix.speedMps,
+          processedFix.speedMps,
           Math.max(0, previous.speedMps - 15 * dt),
           previous.speedMps + 12 * dt,
         )
-      : fix.speedMps;
+      : processedFix.speedMps;
     const rawKph = boundedSpeedMps * 3.6;
     const alpha = clamp(1 - Math.exp(-dt / 0.55), 0.45, 0.92);
     smoothedSpeedRef.current = smoothedSpeedRef.current === 0
@@ -635,21 +694,31 @@ export default function NavigatorApp() {
       : smoothedSpeedRef.current + alpha * (rawKph - smoothedSpeedRef.current);
     if (rawKph < 1) smoothedSpeedRef.current = 0;
 
-    const started = fix.timestamp >= activeSession.startTimestamp;
     let nav = navigationRef.current;
     if (started && !stageStartedRef.current) nav = activateStageAtDistance(matchResult.routeDistance);
     if (
       started &&
-      previous &&
-      previous.timestamp >= activeSession.startTimestamp &&
-      fix.accuracy <= 30 &&
-      dt <= 3 &&
-      displacement > Math.max(2.5, fix.accuracy * 0.3) &&
-      displacement / dt < 70
+      processedFix.accuracy <= 30 &&
+      motion.distanceDeltaM > 0
     ) {
-      actualDistanceRef.current += displacement;
+      let stageFraction = 1;
+      if (
+        !motion.releasedFromStationary &&
+        motion.distanceFromTimestamp !== undefined &&
+        motion.distanceFromTimestamp < activeSession.startTimestamp
+      ) {
+        const span = processedFix.timestamp - motion.distanceFromTimestamp;
+        stageFraction = span > 0
+          ? clamp(
+              (processedFix.timestamp - activeSession.startTimestamp) / span,
+              0,
+              1,
+            )
+          : 0;
+      }
+      actualDistanceRef.current += motion.distanceDeltaM * stageFraction;
     }
-    if (started && fix.accuracy <= 30) {
+    if (started && processedFix.accuracy <= 30 && motion.decision === "ACCEPTED") {
       topSpeedRef.current = Math.max(topSpeedRef.current, smoothedSpeedRef.current);
     }
     if (started) {
@@ -658,23 +727,29 @@ export default function NavigatorApp() {
         eventsRef.current,
         instructionsRef.current,
         matchResult.routeDistance,
-        fix.timestamp,
+        processedFix.timestamp,
         matchResult.reliable,
       );
       navigationRef.current = nav;
       setNavigation(nav);
-      appendPersistentFix(fix, matchResult, nav, smoothedSpeedRef.current);
+      appendPersistentFix(
+        processedFix,
+        matchResult,
+        nav,
+        smoothedSpeedRef.current,
+        motion,
+      );
     }
 
-    previousRawFixRef.current = fix;
+    previousRawFixRef.current = processedFix;
     setMatch(matchResult);
     routeDistanceRef.current = matchResult.routeDistance;
     setRouteDistance(matchResult.routeDistance);
     setActualDistance(actualDistanceRef.current);
     setDisplaySpeed(smoothedSpeedRef.current);
-    setGpsAccuracy(fix.accuracy);
-    setLastGpsTimestamp(fix.timestamp);
-    setLastHeading(fix.heading);
+    setGpsAccuracy(processedFix.accuracy);
+    setLastGpsTimestamp(processedFix.timestamp);
+    setLastHeading(processedFix.heading);
     setGpsStatus("ready");
     setGpsError("");
   };
@@ -691,7 +766,6 @@ export default function NavigatorApp() {
         const previous = previousRawFixRef.current;
         const receivedAt = Date.now();
         const timestamp = position.timestamp || receivedAt;
-        if (previous && timestamp <= previous.timestamp) return;
         const lat = position.coords.latitude;
         const lon = position.coords.longitude;
         const dt = previous ? Math.max(0.1, (timestamp - previous.timestamp) / 1_000) : 1;
@@ -700,13 +774,11 @@ export default function NavigatorApp() {
           ? movement / dt
           : 0;
         const reported = position.coords.speed;
-        const speedMps = clamp(
+        const reportedSpeedMps =
           reported !== null && Number.isFinite(reported) && reported >= 0
             ? reported
-            : calculated,
-          0,
-          70,
-        );
+            : undefined;
+        const speedMps = reportedSpeedMps ?? calculated;
         const reportedHeading = position.coords.heading;
         const movementHeading = previous && movement > 4
           ? bearing(previous, { lat, lon })
@@ -721,6 +793,7 @@ export default function NavigatorApp() {
           lon,
           accuracy: position.coords.accuracy,
           speedMps,
+          reportedSpeedMps,
           heading,
         });
       },
@@ -827,6 +900,7 @@ export default function NavigatorApp() {
     const events = buildNavigationEvents(selectedRoute, stage, turns);
     const matcher = new RouteMatcher(selectedRoute.points, stage.startRouteKm * 1_000);
     matcherRef.current = matcher;
+    motionFilterRef.current.reset();
     routeRef.current = selectedRoute;
     eventsRef.current = events;
     instructionsRef.current = instructions;
@@ -840,6 +914,11 @@ export default function NavigatorApp() {
     navigationRef.current = initial;
     setNavigation(initial);
     previousRawFixRef.current = null;
+    lastMatchRef.current = {
+      ...emptyMatch,
+      routeDistance: stage.startRouteKm * 1_000,
+      nearestRouteDistance: stage.startRouteKm * 1_000,
+    };
     smoothedSpeedRef.current = 0;
     actualDistanceRef.current = 0;
     topSpeedRef.current = 0;
@@ -863,7 +942,7 @@ export default function NavigatorApp() {
     setRouteDistance(stage.startRouteKm * 1_000);
     setActualDistance(0);
     setDisplaySpeed(0);
-    setMatch({ ...emptyMatch, routeDistance: stage.startRouteKm * 1_000 });
+    setMatch(lastMatchRef.current);
     setStageStatus(active.status);
     setTab("rally");
     if (runId) {
@@ -946,6 +1025,9 @@ export default function NavigatorApp() {
     sessionRef.current = null;
     routeRef.current = null;
     matcherRef.current = null;
+    motionFilterRef.current.reset();
+    previousRawFixRef.current = null;
+    lastMatchRef.current = emptyMatch;
     runMetadataRef.current = null;
     setSession(null);
     setStageStatus("idle");
@@ -1058,7 +1140,9 @@ export default function NavigatorApp() {
     const columns: (keyof RunLogEntry)[] = [
       "runId", "sequence", "timestamp", "receivedAt", "latitude", "longitude",
       "accuracyM", "rawSpeedKph", "displaySpeedKph", "headingDeg", "matchStatus",
-      "matchReason", "routeDistanceM", "stageOdoM", "actualDistanceM", "offRouteM",
+      "motionState", "fixDecision", "fixReason", "interFixGapMs",
+      "impliedSpeedKph", "stationaryDurationMs", "matchReason",
+      "routeDistanceM", "stageOdoM", "actualDistanceM", "offRouteM",
       "segment", "nearestRouteDistanceM", "routeReliable", "routeAmbiguous",
       "upcomingTurnId", "upcomingTurnLabel", "upcomingTurnDistanceM",
       "upcomingTurnSource", "upcomingTurnConfidence", "nextInstructionId",
@@ -1178,6 +1262,17 @@ export default function NavigatorApp() {
     return <main className="boot-screen"><strong>EXTREME RALLY</strong><span>Loading navigator…</span></main>;
   }
 
+  if (recceOpen) {
+    return (
+      <RecceRecorder
+        appVersion={APP_VERSION}
+        buildId={BUILD_ID}
+        onClose={() => setRecceOpen(false)}
+        onImportGpx={importGpxText}
+      />
+    );
+  }
+
   return (
     <main className={`app-shell ${stageStatus === "running" && tab === "rally" ? "stage-active" : ""}`}>
       <header className="topbar">
@@ -1224,12 +1319,13 @@ export default function NavigatorApp() {
               <div className="panel-heading">
                 <div><span>ROUTE</span><h2>GPX package</h2></div>
                 <div className="panel-actions">
+                  <button className="recce-launch-button" disabled={setupLocked} onClick={() => setRecceOpen(true)}>RECORD RECCE</button>
                   <button disabled={!selectedRoute || setupLocked} onClick={removeSelectedRoute}>REMOVE</button>
                   <button disabled={setupLocked} onClick={() => gpxInputRef.current?.click()}>+ GPX</button>
                 </div>
               </div>
               {!selectedRoute ? (
-                <div className="empty-state"><strong>No route loaded</strong><p>Upload an organiser GPX to begin.</p></div>
+                <div className="empty-state"><strong>No route loaded</strong><p>Upload an organiser GPX or record the route during recce.</p><button className="recce-empty-action" disabled={setupLocked} onClick={() => setRecceOpen(true)}>OPEN RECCE RECORDER</button></div>
               ) : (
                 <>
                   <label className="field">CHOSEN ROUTE
@@ -1476,4 +1572,3 @@ export default function NavigatorApp() {
     </main>
   );
 }
-
