@@ -1,7 +1,10 @@
 const assert = require("node:assert/strict");
 const { RouteMatcher } = require("../.test-build/matcher.js");
 const { MotionFilter } = require("../.test-build/motion.js");
-const { buildTurnCalls } = require("../.test-build/turns.js");
+const {
+  buildTurnCalls,
+  selectNextPanelTurn,
+} = require("../.test-build/turns.js");
 const {
   acceptedRecceSegments,
   buildRecceGpx,
@@ -306,6 +309,71 @@ function motionFix(distance, timestamp, reportedSpeedMps, accuracy = 5, lateral 
   const explicit = calls.find((call) => call.distance === 100);
   assert.equal(explicit?.direction, "RIGHT");
   assert.equal(explicit?.severity, "SHARP");
+}
+
+{
+  const metres = METRES_PER_DEGREE;
+  const sparseCornerPoints = [
+    { lat: 0, lon: 0, distance: 0, segment: 0 },
+    { lat: 0, lon: 183 / metres, distance: 183, segment: 0 },
+    { lat: 0, lon: 201 / metres, distance: 201, segment: 0 },
+    { lat: -18 / metres, lon: 201 / metres, distance: 219, segment: 0 },
+    { lat: -173 / metres, lon: 201 / metres, distance: 374, segment: 0 },
+  ];
+  const calls = buildTurnCalls({
+    id: "sparse-corner",
+    contentHash: "test",
+    name: "Sparse corner",
+    direction: "FORWARD",
+    importedAt: 0,
+    points: sparseCornerPoints,
+    instructions: [],
+    quality: {
+      pointCount: sparseCornerPoints.length,
+      instructionCount: 0,
+      totalDistance: 374,
+      medianGap: 86.5,
+      p95Gap: 183,
+      maximumGap: 183,
+      gapsOver140m: 2,
+      lowConfidenceDistance: 338,
+    },
+  });
+  const recovered = calls.find((call) =>
+    call.source === "SPARSE_VERTEX" &&
+    call.distance >= 185 &&
+    call.distance <= 205
+  );
+  assert.equal(recovered?.direction, "RIGHT");
+  assert.equal(recovered?.severity, "SHARP");
+  assert.equal(recovered?.confidence, "MEDIUM");
+}
+
+{
+  const upcoming = {
+    id: "turn-2",
+    distance: 500,
+    passDistance: 514,
+    direction: "RIGHT",
+    severity: "SHARP",
+    angle: 90,
+    source: "TRACK",
+    confidence: "HIGH",
+  };
+  const following = {
+    ...upcoming,
+    id: "turn-3",
+    distance: 800,
+    direction: "LEFT",
+  };
+  const beforeLeadWindow = selectNextPanelTurn(upcoming, following, false, 200);
+  assert.equal(beforeLeadWindow.turn?.id, "turn-2");
+  assert.equal(beforeLeadWindow.distance, 300);
+  assert.equal(beforeLeadWindow.relativeToUpcoming, false);
+  const insideLeadWindow = selectNextPanelTurn(upcoming, following, true, 400);
+  assert.equal(insideLeadWindow.turn?.id, "turn-3");
+  assert.equal(insideLeadWindow.distance, 300);
+  assert.equal(insideLeadWindow.relativeToUpcoming, true);
 }
 
 console.log("core tests passed");

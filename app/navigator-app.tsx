@@ -48,7 +48,7 @@ import {
   saveRouteAndConfig,
   updateRun,
 } from "./core/storage";
-import { buildTurnCalls, turnLeadDistance } from "./core/turns";
+import { buildTurnCalls, selectNextPanelTurn, turnLeadDistance } from "./core/turns";
 import type {
   Instruction,
   MatchResult,
@@ -65,8 +65,8 @@ import type {
   ZoneDefinition,
 } from "./core/types";
 
-const APP_VERSION = "1.1.0";
-const BUILD_ID = "2026.11.21.1";
+const APP_VERSION = "1.1.1";
+const BUILD_ID = "2026.11.30.1";
 const SELECTED_ROUTE_KEY = "xr-v1-selected-route";
 const END_HOLD_MS = 1_000;
 
@@ -1214,6 +1214,12 @@ export default function NavigatorApp() {
   const turnDistance = upcomingTurn ? upcomingTurn.distance - extrapolatedRouteDistance : undefined;
   const turnActive = upcomingTurn && turnDistance !== undefined &&
     turnDistance <= turnLeadDistance(upcomingTurn, displaySpeed);
+  const nextPanelTurn = selectNextPanelTurn(
+    upcomingTurn,
+    followingTurn,
+    Boolean(turnActive),
+    extrapolatedRouteDistance,
+  );
   const nextInstruction = activeInstructions[
     Math.min(navigation.instructionCursor, activeInstructions.length - 1)
   ];
@@ -1537,7 +1543,7 @@ export default function NavigatorApp() {
                 )}
 
                 <div className="lower-calls">
-                  <section className="next-card"><span>NEXT</span><strong>{followingTurn ? `${followingTurn.severity} ${followingTurn.direction}` : "NO FOLLOWING CALL"}</strong><b>{followingTurn && upcomingTurn ? `+${formatDistance(followingTurn.distance - upcomingTurn.distance)}` : "—"}</b></section>
+                  <section className="next-card"><span>NEXT</span><strong>{nextPanelTurn.turn ? `${nextPanelTurn.turn.severity} ${nextPanelTurn.turn.direction}` : "NO FOLLOWING CALL"}</strong><b>{nextPanelTurn.distance !== undefined ? `${nextPanelTurn.relativeToUpcoming ? "+" : ""}${formatDistance(Math.max(0, nextPanelTurn.distance))}` : "—"}</b></section>
                   <section className="roadbook-card"><span>ROADBOOK</span><strong>{nextInstruction?.number || "FINISH"}</strong><p>{nextInstruction?.note || nextInstruction?.label || "Use physical roadbook"}</p><b>{routeReliable && nextInstruction ? formatDistance(nextInstruction.routeDistance - extrapolatedRouteDistance) : "UNRELIABLE"}</b></section>
                 </div>
 
