@@ -41,6 +41,7 @@ export function stageInstructions(route: RouteRecord, stage: StageProfile) {
   const finish = (stage.finishRouteKm ?? route.quality.totalDistance / 1000) * 1000 + 20;
   return route.instructions.filter(
     (instruction) =>
+      (!instruction.stageId || instruction.stageId === stage.id) &&
       instruction.routeDistance >= start && instruction.routeDistance <= finish,
   );
 }
@@ -137,6 +138,18 @@ export function initialiseNavigation(
     initialised: true,
     transitions: [],
   };
+}
+
+export function initialiseSimulationNavigation(
+  events: NavigationEvent[],
+  instructions: Instruction[],
+  startDistance: number,
+  startTimestamp: number,
+  startInstructionId?: string,
+): NavigationState {
+  if (!Number.isFinite(startTimestamp)) throw new Error("Invalid simulation start time");
+  return { ...initialiseNavigation(events, instructions, startDistance, startInstructionId),
+    lastReliableTimestamp: startTimestamp };
 }
 
 export function advanceNavigation(

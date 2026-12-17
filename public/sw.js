@@ -1,8 +1,39 @@
-const BUILD = "2026.12.17.1";
+const BUILD = "2026.12.17.2";
 const CACHE_PREFIX = "xr-navigator-v1-";
 const CACHE = `${CACHE_PREFIX}${BUILD}`;
 const READY = "/__xr_offline_ready__";
 const SHELL = ["/manifest.webmanifest", "/favicon.svg", "/icon-192.png", "/icon-512.png"];
+
+function pageAssets(html) {
+  return [...new Set([...html.matchAll(/(?:src|href)=["']([^"']+)["']/g)]
+    .map(match => match[1]).filter(url => url.startsWith("/_next/static/")))];
+}
+
+async function completeCache(cache) {
+  const page = await cache.match("/");
+  if (!page) return false;
+  const assets = pageAssets(await page.clone().text());
+  if (!assets.some(url => /\.js(?:\?|$)/.test(url))) return false;
+  const found = await Promise.all([...SHELL, ...assets].map(url => cache.match(url)));
+  return found.every(Boolean);
+}
+
+async function pruneCaches() {
+  const keys = await caches.keys();
+  const currentIndex = keys.indexOf(CACHE);
+  if (currentIndex < 0 || !await completeCache(await caches.open(CACHE))) {
+    throw new Error("Cannot activate an incomplete offline cache");
+  }
+  // CacheStorage keys are in creation order. Caches created after this one may
+  // belong to a newer installing/waiting worker and must not be removed here.
+  let previousKept = false;
+  for (const key of keys.slice(0, currentIndex).reverse()) {
+    if (!key.startsWith(CACHE_PREFIX)) continue;
+    if (!previousKept && await completeCache(await caches.open(key))) {
+      previousKept = true;
+    } else await caches.delete(key);
+  }
+}
 
 async function precacheShell() {
   const cache = await caches.open(CACHE);
@@ -12,9 +43,7 @@ async function precacheShell() {
     if (!page.ok) throw new Error("Offline shell download failed");
     const html = await page.clone().text();
     await cache.put("/", page);
-    const assets = [...html.matchAll(/(?:src|href)=["']([^"']+)["']/g)]
-      .map(match => match[1])
-      .filter(url => url.startsWith("/_next/static/"));
+    const assets = pageAssets(html);
     if (!assets.some(url => /\.js(?:\?|$)/.test(url))) throw new Error("Offline scripts missing");
     // Wait for every attempted write before deleting a failed cache.
     const results = await Promise.allSettled([...new Set([...SHELL, ...assets])].map(async url => {
@@ -36,8 +65,9 @@ self.addEventListener("install", event => {
 });
 
 self.addEventListener("activate", event => {
-  // Keep previous versions available for existing hashed-asset requests.
-  event.waitUntil(self.clients.claim());
+  // Installation is complete and existing windows have closed. Retain the
+  // current version plus the latest complete predecessor, scoped to this app.
+  event.waitUntil(pruneCaches().then(() => self.clients.claim()));
 });
 
 self.addEventListener("message", event => {

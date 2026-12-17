@@ -16,6 +16,7 @@ export type InstructionKind =
 
 export type Instruction = {
   id: string;
+  stageId?: string;
   number: string;
   label: string;
   note: string;
@@ -74,6 +75,7 @@ export type StageProfile = {
   startOdoKm: number;
   startInstructionId?: string;
   zones: ZoneDefinition[];
+  reviewRequired?: boolean;
 };
 
 export type RouteConfig = {

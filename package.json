@@ -1,12 +1,12 @@
 {
   "name": "extreme-rally-navigator",
-  "version": "1.1.2-preview.1",
+  "version": "1.1.2-preview.2",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test:core": "tsc app/core/types.ts app/core/geo.ts app/core/gpx.ts app/core/recce.ts app/core/recce-writer.ts app/core/storage.ts app/core/turns.ts app/core/events.ts app/core/matcher.ts app/core/motion.ts --target ES2022 --module commonjs --moduleResolution node --outDir .test-build --skipLibCheck --noEmitOnError --isolatedModules false && node scripts/core-tests.cjs && node scripts/regression-tests.cjs"
+    "test:core": "tsc app/core/types.ts app/core/geo.ts app/core/gpx.ts app/core/route-config.ts app/core/recce.ts app/core/recce-writer.ts app/core/storage.ts app/core/turns.ts app/core/events.ts app/core/matcher.ts app/core/motion.ts --target ES2022 --module commonjs --moduleResolution node --outDir .test-build --skipLibCheck --noEmitOnError --isolatedModules false && node scripts/core-tests.cjs && node scripts/regression-tests.cjs && node scripts/multistage-tests.cjs"
   },
   "dependencies": {
     "next": "16.2.6",

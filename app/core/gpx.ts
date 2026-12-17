@@ -152,13 +152,9 @@ export async function parseGpx(text: string, fileName: string): Promise<RouteRec
 }
 
 export function reverseRoute(source: RouteRecord): RouteRecord {
-  const reversedCoordinates = [...source.points].reverse();
-  let cumulative = 0;
-  const points = reversedCoordinates.map((point, index) => {
-    if (index) cumulative += haversine(reversedCoordinates[index - 1], point);
-    return { ...point, distance: cumulative };
-  });
   const total = source.points.at(-1)?.distance || 0;
+  const reversedCoordinates = [...source.points].reverse();
+  const points = reversedCoordinates.map(point => ({ ...point, distance: total - point.distance }));
   const reverseKind = { START: "FINISH", FINISH: "START", DZ: "FZ", FZ: "DZ" } as const;
   const reversedWords: Record<string, string> = { LEFT: "RIGHT", RIGHT: "LEFT", ...reverseKind };
   const reverseLabel = (label: string) => label.replace(/\b(LEFT|RIGHT|START|FINISH|DZ|FZ)\b/gi,
@@ -201,7 +197,8 @@ export function defaultStage(route: RouteRecord): StageProfile {
   const startRouteKm = (start?.routeDistance || 0) / 1000;
   const zones: ZoneDefinition[] = [];
   let openDz: Instruction | undefined;
-  route.instructions.forEach((instruction) => {
+  route.instructions.filter(instruction => instruction.routeDistance >= startRouteKm * 1000 &&
+    instruction.routeDistance <= (finish?.routeDistance ?? route.quality.totalDistance)).forEach((instruction) => {
     if (instruction.kind === "DZ") openDz = instruction;
     if (instruction.kind === "FZ" && openDz && instruction.routeDistance > openDz.routeDistance) {
       zones.push({
@@ -325,8 +322,14 @@ export function importRoadbookCsv(
       ? (kindText as InstructionKind)
       : instructionKind(label, note);
     const headingValue = numericCell(index("heading"));
+    const declaredStage = index("stage_id") >= 0 ? row[index("stage_id")]?.trim() : "";
+    if (declaredStage && declaredStage !== stage.id) {
+      throw new Error(`CSV row ${rowIndex + 2} belongs to a different stage. Import one selected stage at a time.`);
+    }
+    const explicitId = index("instruction_id") >= 0 ? row[index("instruction_id")]?.trim() : "";
     return {
-      id: `csv-${rowIndex}-${number}`,
+      id: explicitId || `csv-${crypto.randomUUID()}`,
+      stageId: stage.id,
       number,
       label: label || number,
       note,

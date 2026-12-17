@@ -1,4 +1,15 @@
-# Extreme Rally Navigator v1.1.2 Preview 1
+# Extreme Rally Navigator v1.1.2 Preview 2
+
+## Multi-stage integrity — build 2026.12.17.2
+
+- IMPORT STAGE CSV updates the selected stage and preserves every other stage's instructions. Stable IDs and stage ownership prevent repeated numbers in different stages from changing the wrong boundary.
+- CSV rows may include `instruction_id` for an existing instruction and `stage_id` for the selected stage. Ambiguous matches, missing referenced rows, duplicate IDs and positions outside the stage are rejected before saving.
+- Reverse creation copies every stage and zone, including manual route-km and stage-ODO boundaries. Existing reverse copies can be retained while creating a fresh complete copy. Review each reversed stage's ODO convention, notes and start time before confirming it.
+- Simulation seeds its initial position and timestamp, so an instruction or DZ at the exact start is confirmed at the starting timestamp on the first movement.
+- Offline activation keeps the current complete cache and the latest complete predecessor, removes older app caches, and preserves newer pending installations and unrelated caches.
+- Integration checks exercise CSV import, reference preservation, IndexedDB save/reload, reverse generation and simulation together, plus repeated offline release lifecycles.
+
+The release branch remains separate from `main` until review. See [the release workflow](docs/RELEASE.md).
 
 ## Preview hardening — build 2026.12.17.1
 
@@ -13,7 +24,7 @@
 - Activates offline updates only after all essential downloads succeed. Updates wait until app windows close and retain the previous cache.
 - Shows offline readiness in Setup and adds regression coverage for these cases.
 
-Check the header for V1.1.2-preview.1. Open the preview online and wait for **Ready for offline use** before testing offline. To apply an update, close every window for that preview and reopen it. This preview still needs field validation on the intended phone and GNSS receiver.
+Check the header for V1.1.2-preview.2. Open the preview online and wait for **Ready for offline use** before testing offline. To apply an update, close every window for that preview and reopen it. This preview still needs field validation on the intended phone and GNSS receiver.
 
 Production build based directly on the proven v1.1.0 Recce Recorder release.
 
@@ -93,7 +104,7 @@ Optional columns: `label`, `note`, `kind`, `heading`. Valid kinds are `START`, `
 5. Commit once and let Vercel deploy.
 6. Confirm the Vercel build ends with `Compiled successfully` and `Finished TypeScript`.
 7. Open the deployed URL online once, close every older installed PWA/tab, then reopen it. This lets the new service worker cache the v1 shell.
-8. The header must show `V1.1.2-preview.1` before testing. Exported logs record build `2026.12.17.1`.
+8. The header must show `V1.1.2-preview.2` before testing. Exported logs record build `2026.12.17.2`.
 
 Do not mix v0.11 files with this source tree. There is only one `navigator-app.tsx`, under `app/`.
 

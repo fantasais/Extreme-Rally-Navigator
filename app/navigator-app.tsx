@@ -15,6 +15,7 @@ import {
   buildNavigationEvents,
   eventFinished,
   initialiseNavigation,
+  initialiseSimulationNavigation,
   resolveZones,
   seekNavigation,
   setInstructionCursor,
@@ -30,11 +31,10 @@ import {
   defaultConfig,
   defaultStage,
   localDateTime,
-  importRoadbookCsv,
   markerRouteDistance,
   parseGpx,
-  reverseRoute,
 } from "./core/gpx";
+import { importStageRoadbookCsv, reverseRouteWithConfig, removeStageProfile } from "./core/route-config";
 import { RouteMatcher } from "./core/matcher";
 import { MotionFilter, type MotionResult } from "./core/motion";
 import {
@@ -68,8 +68,8 @@ import type {
   ZoneDefinition,
 } from "./core/types";
 
-const APP_VERSION = "1.1.2-preview.1";
-const BUILD_ID = "2026.12.17.1";
+const APP_VERSION = "1.1.2-preview.2";
+const BUILD_ID = "2026.12.17.2";
 const SELECTED_ROUTE_KEY = "xr-v1-selected-route";
 const END_HOLD_MS = 1_000;
 
@@ -513,27 +513,12 @@ export default function NavigatorApp() {
   const loadRoadbook = async (file?: File) => {
     if (!file || !selectedRoute || !selectedConfig || !selectedStage || setupLocked) return;
     try {
-      const updated = importRoadbookCsv(selectedRoute, selectedStage, await file.text());
-      const mapId = (id?: string) => {
-        const number = selectedRoute.instructions.find(i => i.id === id)?.number;
-        return updated.instructions.find(i => i.number === number)?.id;
-      };
-      const mapMarker = (marker: ZoneDefinition["start"]): ZoneDefinition["start"] => {
-        if (marker.mode !== "INSTRUCTION") return marker;
-        const id = mapId(String(marker.value));
-        if (!id) throw new Error("CSV omits an instruction used by a speed zone. Include that instruction number or change the zone boundary first.");
-        return { ...marker, value: id };
-      };
-      const config: RouteConfig = { ...selectedConfig, stages: selectedConfig.stages.map(stage => ({
-        ...stage,
-        startInstructionId: mapId(stage.startInstructionId),
-        zones: stage.zones.map(zone => ({ ...zone, start: mapMarker(zone.start), finish: mapMarker(zone.finish) })),
-      })) };
+      const { route: updated, config } = importStageRoadbookCsv(selectedRoute, selectedConfig, selectedStage.id, await file.text());
       await saveRouteAndConfig(updated, config);
       setRoutes(current => current.map(route => route.id === updated.id ? updated : route));
       setConfigs(current => ({ ...current, [updated.id]: config }));
       setSetupError("");
-      setNotice(`Imported ${updated.instructions.length} roadbook instructions. Verify stage limits and zones before starting.`);
+      setNotice(`Updated roadbook for ${selectedStage.name}. Other stages were preserved. Verify its stage limits and zones before starting.`);
     } catch (error) {
       setSetupError(`CSV import failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -553,21 +538,38 @@ export default function NavigatorApp() {
     setSelectedRouteId(remaining[0]?.id || "");
   };
 
+  const removeSelectedStage = async () => {
+    if (!selectedRoute || !selectedConfig || !selectedStage || setupLocked) return;
+    try {
+      const result = removeStageProfile(selectedRoute, selectedConfig, selectedStage.id);
+      await saveRouteAndConfig(result.route, result.config);
+      setRoutes(current => current.map(route => route.id === result.route.id ? result.route : route));
+      setConfigs(current => ({ ...current, [result.route.id]: result.config }));
+    } catch (error) {
+      setSetupError(`Could not remove stage: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
   const createReverse = async () => {
-    if (!selectedRoute || setupLocked) return;
-    const reversed = reverseRoute(selectedRoute);
-    const existing = routes.find((route) => route.id === reversed.id);
-    if (existing) {
+    if (!selectedRoute || !selectedConfig || setupLocked) return;
+    const existing = routes.find((route) => route.id === `${selectedRoute.id}-reverse`);
+    if (existing && !window.confirm("Create a fresh reverse copy with all current stages and zones? The existing reverse route and its edits will be kept.")) {
       setSelectedRouteId(existing.id);
-      setNotice("Reverse profile already exists");
+      setNotice("Existing reverse profile selected");
       return;
     }
-    const config = defaultConfig(reversed);
-    await saveRouteAndConfig(reversed, config);
-    setRoutes((current) => [...current, reversed]);
-    setConfigs((current) => ({ ...current, [reversed.id]: config }));
-    setSelectedRouteId(reversed.id);
-    setNotice("Reverse route created; verify stage markers and zones before use");
+    try {
+      const result = reverseRouteWithConfig(selectedRoute, selectedConfig);
+      const reversed = existing ? { ...result.route, id: `${result.route.id}-${crypto.randomUUID()}`, name: `${result.route.name} · NEW SETUP` } : result.route;
+      const config = { ...result.config, routeId: reversed.id };
+      await saveRouteAndConfig(reversed, config);
+      setRoutes((current) => [...current, reversed]);
+      setConfigs((current) => ({ ...current, [reversed.id]: config }));
+      setSelectedRouteId(reversed.id);
+      setNotice(`Reverse route created with ${config.stages.length} stages and their zones. Review and confirm each stage before use.`);
+    } catch (error) {
+      setSetupError(`Could not reverse setup: ${error instanceof Error ? error.message : String(error)}`);
+    }
   };
 
   const stopTracking = () => {
@@ -671,16 +673,16 @@ export default function NavigatorApp() {
     );
   };
 
-  const activateStageAtDistance = (distance: number) => {
+  const activateStageAtDistance = (distance: number, simulationTimestamp?: number) => {
     const activeSession = sessionRef.current;
     if (!activeSession || stageStartedRef.current) return navigationRef.current;
     const instructions = instructionsRef.current;
-    const initial = initialiseNavigation(
+    const initial = simulationTimestamp === undefined ? initialiseNavigation(
       eventsRef.current,
       instructions,
       distance,
       activeSession.stage.startInstructionId,
-    );
+    ) : initialiseSimulationNavigation(eventsRef.current, instructions, distance, simulationTimestamp, activeSession.stage.startInstructionId);
     navigationRef.current = initial;
     setNavigation(initial);
     stageStartedRef.current = true;
@@ -865,8 +867,9 @@ export default function NavigatorApp() {
     const start = stage.startRouteKm * 1_000;
     const finish = (stage.finishRouteKm ?? route.quality.totalDistance / 1_000) * 1_000;
     let distance = start;
-    let previousTick = Date.now();
-    activateStageAtDistance(start);
+    let previousTick = sessionRef.current?.startTimestamp ?? Date.now();
+    activateStageAtDistance(start, previousTick);
+    setLastGpsTimestamp(previousTick);
     setMatch({
       ...emptyMatch,
       status: "MATCHED",
@@ -911,6 +914,7 @@ export default function NavigatorApp() {
   };
 
   const validateSetup = (route: RouteRecord, stage: StageProfile) => {
+    if (stage.reviewRequired) return "Review and confirm this reversed stage's limits, ODO, notes and zones in Setup before starting.";
     if (stage.startRouteKm < 0 || stage.startRouteKm * 1_000 > route.quality.totalDistance) {
       return "Stage start falls outside the GPX";
     }
@@ -1382,7 +1386,7 @@ export default function NavigatorApp() {
               <div className="panel-heading">
                 <div><span>ROUTE</span><h2>GPX package</h2></div>
                   <div className="panel-actions">
-                    <button disabled={!selectedRoute || setupLocked} onClick={() => csvInputRef.current?.click()}>IMPORT CSV</button>
+                    <button disabled={!selectedRoute || setupLocked} onClick={() => csvInputRef.current?.click()}>IMPORT STAGE CSV</button>
                   <button className="recce-launch-button" disabled={setupLocked} onClick={() => setRecceOpen(true)}>RECORD RECCE</button>
                   <button disabled={!selectedRoute || setupLocked} onClick={removeSelectedRoute}>REMOVE</button>
                   <button disabled={setupLocked} onClick={() => gpxInputRef.current?.click()}>+ GPX</button>
@@ -1398,6 +1402,7 @@ export default function NavigatorApp() {
                     </select>
                   </label>
                   <div className="route-title"><strong>{selectedRoute.name}</strong><span>{selectedRoute.direction}</span></div>
+                  {selectedStage && <p className="helper">CSV import updates {selectedStage.name} only. Select a different SS below before importing its roadbook.</p>}
                   <div className="metric-grid route-metrics">
                     <div><span>DISTANCE</span><strong>{(selectedRoute.quality.totalDistance / 1_000).toFixed(1)}</strong><small>km</small></div>
                     <div><span>ROADBOOK</span><strong>{selectedRoute.instructions.length}</strong></div>
@@ -1422,12 +1427,9 @@ export default function NavigatorApp() {
                   <div className="panel-heading">
                     <div><span>STAGE LIMITS</span><h2>Start and finish</h2></div>
                     <div className="panel-actions">
-                      <button disabled={setupLocked || selectedConfig.stages.length <= 1} onClick={() => {
-                        const remaining = selectedConfig.stages.filter((stage) => stage.id !== selectedStage.id);
-                        commitConfig({ ...selectedConfig, stages: remaining, selectedStageId: remaining[0].id });
-                      }}>REMOVE SS</button>
+                      <button disabled={setupLocked || selectedConfig.stages.length <= 1} onClick={() => void removeSelectedStage()}>REMOVE SS</button>
                       <button disabled={setupLocked} onClick={() => {
-                        const added = { ...defaultStage(selectedRoute), id: `stage-${crypto.randomUUID()}`, name: `SS ${selectedConfig.stages.length + 1}` };
+                        const added = { ...defaultStage(selectedRoute), id: `stage-${crypto.randomUUID()}`, name: `SS ${selectedConfig.stages.length + 1}`, startInstructionId: undefined, zones: [] };
                         commitConfig({ ...selectedConfig, stages: [...selectedConfig.stages, added], selectedStageId: added.id });
                       }}>+ SS</button>
                     </div>
@@ -1442,6 +1444,11 @@ export default function NavigatorApp() {
                   <label className="field compact-stage-name">SS NAME
                     <input disabled={setupLocked} value={selectedStage.name} onChange={(event) => updateSelectedStage((stage) => ({ ...stage, name: event.target.value }))} />
                   </label>
+
+                  {selectedStage.reviewRequired && <div className="notice-banner">
+                    <p>Review this reversed stage's start/finish, ODO convention, notes and every zone. Enter a new official start time if arming a scheduled start.</p>
+                    <button disabled={setupLocked} onClick={() => updateSelectedStage(stage => ({ ...stage, reviewRequired: false }))}>CONFIRM REVERSE SETUP</button>
+                  </div>}
 
                   <div className="stage-boundaries">
                     <div className="boundary-card start-boundary">

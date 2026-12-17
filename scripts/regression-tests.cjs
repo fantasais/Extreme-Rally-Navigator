@@ -112,7 +112,12 @@ async function run() {
 }
 
 async function testServiceWorker(failAsset) {
-  const handlers = {}; const buckets = new Map([['xr-navigator-v1-previous', new Map()], ['other-app', new Map()]]);
+  const previous = new Map([
+    ['/', new Response('<script src="/_next/static/previous.js"></script>')],
+    ...['/manifest.webmanifest', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/_next/static/previous.js']
+      .map(path => [path, new Response('previous asset')]),
+  ]);
+  const handlers = {}; const buckets = new Map([['xr-navigator-v1-previous', previous], ['other-app', new Map()]]);
   let skipped = false;
   const caches = {
     open: async key => {
