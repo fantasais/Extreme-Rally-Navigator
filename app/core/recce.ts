@@ -3,8 +3,13 @@ import type {
   RecceFix,
   RecceMarker,
   RecceSession,
+  RawFix,
   StoredRecceFix,
 } from "./types";
+
+export function usableRecceFix(fix: RawFix | null, now: number) {
+  return Boolean(fix && fix.accuracy <= 30 && now - fix.timestamp >= -1_000 && now - fix.timestamp <= 2_500);
+}
 
 const xmlEscape = (value: string) =>
   value

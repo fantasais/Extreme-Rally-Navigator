@@ -1,4 +1,19 @@
-# Extreme Rally Navigator v1.1.1
+# Extreme Rally Navigator v1.1.2 Preview 1
+
+## Preview hardening — build 2026.12.17.1
+
+- Restores the complete navigation, GPX, motion and storage modules after the partial replacements on v1.1.
+- Reverses directional pacenotes, headings and control kinds; review free-text notes and reverse stage setup before use.
+- Requires moving, consecutive GPS fixes to confirm event crossings and interpolates crossing times. Unobserved crossings remain missed.
+- Retires missed speed zones with an explicit timing uncertainty indicator.
+- Keeps the current turn until GPS confirms it; screen prediction only smooths distance.
+- Accumulates short movement steps without removing stationary-drift and teleport protections.
+- Requires a fresh fix for recce markers. Serializes marker and GPS updates and commits each fix with its session snapshot atomically.
+- Adds IMPORT CSV to Setup. Blank route distances fall back to stage distances; configured instruction boundaries are remapped by number.
+- Activates offline updates only after all essential downloads succeed. Updates wait until app windows close and retain the previous cache.
+- Shows offline readiness in Setup and adds regression coverage for these cases.
+
+Check the header for V1.1.2-preview.1. Open the preview online and wait for **Ready for offline use** before testing offline. To apply an update, close every window for that preview and reopen it. This preview still needs field validation on the intended phone and GNSS receiver.
 
 Production build based directly on the proven v1.1.0 Recce Recorder release.
 
@@ -78,7 +93,7 @@ Optional columns: `label`, `note`, `kind`, `heading`. Valid kinds are `START`, `
 5. Commit once and let Vercel deploy.
 6. Confirm the Vercel build ends with `Compiled successfully` and `Finished TypeScript`.
 7. Open the deployed URL online once, close every older installed PWA/tab, then reopen it. This lets the new service worker cache the v1 shell.
-8. The header must show `V1.1.1` before testing. Exported logs also record build `2026.11.30.1`.
+8. The header must show `V1.1.2-preview.1` before testing. Exported logs record build `2026.12.17.1`.
 
 Do not mix v0.11 files with this source tree. There is only one `navigator-app.tsx`, under `app/`.
 

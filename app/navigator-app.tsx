@@ -20,6 +20,8 @@ import {
   setInstructionCursor,
   stageInstructions,
   zoneEvidence,
+  zoneRelevant,
+  upcomingTurns,
   type ResolvedZone,
 } from "./core/events";
 import { bearing, clamp, haversine, headingDifference, pointAtDistance } from "./core/geo";
@@ -28,6 +30,7 @@ import {
   defaultConfig,
   defaultStage,
   localDateTime,
+  importRoadbookCsv,
   markerRouteDistance,
   parseGpx,
   reverseRoute,
@@ -65,8 +68,8 @@ import type {
   ZoneDefinition,
 } from "./core/types";
 
-const APP_VERSION = "1.1.1";
-const BUILD_ID = "2026.11.30.1";
+const APP_VERSION = "1.1.2-preview.1";
+const BUILD_ID = "2026.12.17.1";
 const SELECTED_ROUTE_KEY = "xr-v1-selected-route";
 const END_HOLD_MS = 1_000;
 
@@ -231,8 +234,10 @@ export default function NavigatorApp() {
   const [runs, setRuns] = useState<RunMetadata[]>([]);
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
   const [recceOpen, setRecceOpen] = useState(false);
+  const [offlineStatus, setOfflineStatus] = useState("Preparing offline access…");
 
   const gpxInputRef = useRef<HTMLInputElement>(null);
+  const csvInputRef = useRef<HTMLInputElement>(null);
   const watchRef = useRef<number | null>(null);
   const simulationRef = useRef<number | null>(null);
   const endHoldRef = useRef<number | null>(null);
@@ -334,15 +339,42 @@ export default function NavigatorApp() {
   }, [stageStatus]);
 
   useEffect(() => {
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => undefined);
-    }
+    const workerMessage = (event: MessageEvent) => {
+      if (event.data?.type === "OFFLINE_STATUS") {
+        setOfflineStatus(event.data.ready && event.data.build === BUILD_ID
+          ? "Ready for offline use" : "Update available. Close all app windows, then reopen to apply.");
+      }
+    };
+    const checkOffline = () => navigator.serviceWorker.controller?.postMessage({ type: "OFFLINE_STATUS" });
+    let disposed = false;
+    if ("serviceWorker" in navigator && process.env.NODE_ENV === "production") {
+      navigator.serviceWorker.addEventListener("message", workerMessage);
+      navigator.serviceWorker.addEventListener("controllerchange", checkOffline);
+      navigator.serviceWorker.register("/sw.js").then(registration => {
+        if (disposed) return;
+        checkOffline();
+        const checkUpdate = () => {
+          if (registration.waiting) setOfflineStatus("Update downloaded. Close all app windows, then reopen to apply.");
+        };
+        checkUpdate();
+        registration.addEventListener("updatefound", () => {
+          registration.installing?.addEventListener("statechange", checkUpdate);
+        });
+      }).catch(() => setOfflineStatus("Offline access unavailable. Reconnect and reopen the app before your stage."));
+    } else setOfflineStatus("Offline access is available in the installed preview or release.");
     const prompt = (event: Event) => {
       event.preventDefault();
       setInstallPrompt(event as InstallPromptEvent);
     };
     window.addEventListener("beforeinstallprompt", prompt);
-    return () => window.removeEventListener("beforeinstallprompt", prompt);
+    return () => {
+      disposed = true;
+      window.removeEventListener("beforeinstallprompt", prompt);
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("message", workerMessage);
+        navigator.serviceWorker.removeEventListener("controllerchange", checkOffline);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -478,6 +510,35 @@ export default function NavigatorApp() {
     }
   };
 
+  const loadRoadbook = async (file?: File) => {
+    if (!file || !selectedRoute || !selectedConfig || !selectedStage || setupLocked) return;
+    try {
+      const updated = importRoadbookCsv(selectedRoute, selectedStage, await file.text());
+      const mapId = (id?: string) => {
+        const number = selectedRoute.instructions.find(i => i.id === id)?.number;
+        return updated.instructions.find(i => i.number === number)?.id;
+      };
+      const mapMarker = (marker: ZoneDefinition["start"]): ZoneDefinition["start"] => {
+        if (marker.mode !== "INSTRUCTION") return marker;
+        const id = mapId(String(marker.value));
+        if (!id) throw new Error("CSV omits an instruction used by a speed zone. Include that instruction number or change the zone boundary first.");
+        return { ...marker, value: id };
+      };
+      const config: RouteConfig = { ...selectedConfig, stages: selectedConfig.stages.map(stage => ({
+        ...stage,
+        startInstructionId: mapId(stage.startInstructionId),
+        zones: stage.zones.map(zone => ({ ...zone, start: mapMarker(zone.start), finish: mapMarker(zone.finish) })),
+      })) };
+      await saveRouteAndConfig(updated, config);
+      setRoutes(current => current.map(route => route.id === updated.id ? updated : route));
+      setConfigs(current => ({ ...current, [updated.id]: config }));
+      setSetupError("");
+      setNotice(`Imported ${updated.instructions.length} roadbook instructions. Verify stage limits and zones before starting.`);
+    } catch (error) {
+      setSetupError(`CSV import failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
   const removeSelectedRoute = async () => {
     if (!selectedRoute || setupLocked) return;
     if (!window.confirm(`Remove "${selectedRoute.name}" and its stage setups from this device?`)) return;
@@ -526,12 +587,8 @@ export default function NavigatorApp() {
     instructions: Instruction[],
     distance: number,
   ) => {
-    const turn = turns.find(
-      (candidate) =>
-        !eventFinished(nav, `turn:${candidate.id}`) &&
-        candidate.passDistance >= distance - 8,
-    );
-    const instruction = instructions[Math.min(nav.instructionCursor, instructions.length - 1)];
+    const turn = upcomingTurns(nav, turns)[0];
+    const instruction = instructions[nav.instructionCursor];
     return { turn, instruction };
   };
 
@@ -552,9 +609,7 @@ export default function NavigatorApp() {
     const zones = resolveZones(route, activeSession.stage);
     const zone = zones.find((candidate) => {
       const evidence = zoneEvidence(nav, candidate, fix.timestamp);
-      return evidence.phase === "ACTIVE" ||
-        (evidence.phase === "ARMED" && candidate.startDistance - matchResult.routeDistance <= 500) ||
-        (evidence.phase === "COMPLETE" && matchResult.routeDistance - candidate.finishDistance < 100);
+      return zoneRelevant(evidence.phase, candidate, matchResult.routeDistance);
     });
     const evidence = zone ? zoneEvidence(nav, zone, fix.timestamp) : undefined;
     const odoOffset = activeSession.odoOffsetM;
@@ -729,6 +784,7 @@ export default function NavigatorApp() {
         matchResult.routeDistance,
         processedFix.timestamp,
         matchResult.reliable,
+        processedFix,
       );
       navigationRef.current = nav;
       setNavigation(nav);
@@ -960,7 +1016,14 @@ export default function NavigatorApp() {
         configuration: stage,
       };
       runMetadataRef.current = metadata;
-      await createRun(metadata);
+      try {
+        await createRun(metadata);
+      } catch (error) {
+        runMetadataRef.current = null;
+        resetForNewLeg();
+        setSetupError(`Could not start run: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
     } else runMetadataRef.current = null;
     if (mode === "test") startSimulation(selectedRoute, stage);
     else startGps();
@@ -1202,15 +1265,8 @@ export default function NavigatorApp() {
     : routeDistance;
   const displayedStageOdo = extrapolatedRouteDistance + (session?.odoOffsetM || 0);
   const elapsedSeconds = session ? Math.max(0, (now - session.startTimestamp) / 1_000) : 0;
-  const displayTurnIndex = activeTurns.findIndex(
-    (turn) =>
-      !eventFinished(navigation, `turn:${turn.id}`) &&
-      turn.passDistance >= extrapolatedRouteDistance - 8,
-  );
-  const upcomingTurn = displayTurnIndex >= 0 ? activeTurns[displayTurnIndex] : undefined;
-  const followingTurn = displayTurnIndex >= 0
-    ? activeTurns.find((turn, index) => index > displayTurnIndex && !eventFinished(navigation, `turn:${turn.id}`))
-    : undefined;
+  const pendingTurns = upcomingTurns(navigation, activeTurns);
+  const [upcomingTurn, followingTurn] = pendingTurns;
   const turnDistance = upcomingTurn ? upcomingTurn.distance - extrapolatedRouteDistance : undefined;
   const turnActive = upcomingTurn && turnDistance !== undefined &&
     turnDistance <= turnLeadDistance(upcomingTurn, displaySpeed);
@@ -1220,16 +1276,12 @@ export default function NavigatorApp() {
     Boolean(turnActive),
     extrapolatedRouteDistance,
   );
-  const nextInstruction = activeInstructions[
-    Math.min(navigation.instructionCursor, activeInstructions.length - 1)
-  ];
+  const nextInstruction = activeInstructions[navigation.instructionCursor];
   const currentInstruction = activeInstructions[navigation.instructionCursor - 1];
   const activeZoneDisplay = activeZones
     .map((zone) => ({ zone, evidence: zoneEvidence(navigation, zone, now) }))
     .find(({ zone, evidence }) =>
-      evidence.phase === "ACTIVE" ||
-      (evidence.phase === "ARMED" && zone.startDistance - extrapolatedRouteDistance <= 500) ||
-      (evidence.phase === "COMPLETE" && extrapolatedRouteDistance - zone.finishDistance < 100),
+      zoneRelevant(evidence.phase, zone, extrapolatedRouteDistance),
     );
 
   useEffect(() => {
@@ -1314,17 +1366,23 @@ export default function NavigatorApp() {
           event.target.value = "";
         }}
       />
+      <input ref={csvInputRef} hidden type="file" accept=".csv,text/csv" onChange={event => {
+        void loadRoadbook(event.target.files?.[0]);
+        event.target.value = "";
+      }} />
       <section className="screen">
         {setupError && <div className="error-banner">{setupError}</div>}
         {notice && <div className="notice-banner" onClick={() => setNotice("")}>{notice}</div>}
 
         {tab === "setup" && (
           <div className="screen-stack">
+            <div className="notice-banner" role="status">{offlineStatus}</div>
             {setupLocked && <div className="locked-banner">STAGE ACTIVE · SETUP LOCKED</div>}
             <section className="panel">
               <div className="panel-heading">
                 <div><span>ROUTE</span><h2>GPX package</h2></div>
-                <div className="panel-actions">
+                  <div className="panel-actions">
+                    <button disabled={!selectedRoute || setupLocked} onClick={() => csvInputRef.current?.click()}>IMPORT CSV</button>
                   <button className="recce-launch-button" disabled={setupLocked} onClick={() => setRecceOpen(true)}>RECORD RECCE</button>
                   <button disabled={!selectedRoute || setupLocked} onClick={removeSelectedRoute}>REMOVE</button>
                   <button disabled={setupLocked} onClick={() => gpxInputRef.current?.click()}>+ GPX</button>
@@ -1518,9 +1576,9 @@ export default function NavigatorApp() {
                     ? zone.finishDistance - extrapolatedRouteDistance
                     : zone.startDistance - extrapolatedRouteDistance;
                   return <section className={`live-zone ${evidence.phase.toLowerCase()} ${evidence.phase === "ACTIVE" && displaySpeed > zone.speedLimitKph + 1 ? "over" : ""}`}>
-                    <div><span>{zone.name}</span><strong>{evidence.phase === "ARMED" ? "DZ AHEAD" : evidence.phase === "ACTIVE" ? "DZ ACTIVE" : "FZ COMPLETE"}</strong><b>{routeReliable ? formatDistance(remaining) : "POSITION ?"}</b></div>
+                    <div><span>{zone.name}{evidence.uncertain ? " · TIMING UNCONFIRMED" : ""}</span><strong>{evidence.phase === "ARMED" ? "DZ AHEAD" : evidence.phase === "ACTIVE" ? "DZ ACTIVE" : "FZ COMPLETE"}</strong><b>{routeReliable ? formatDistance(remaining) : "POSITION ?"}</b></div>
                     <div><span>LIMIT</span><strong>{zone.speedLimitKph}</strong><small>km/h</small></div>
-                    <div><span>{evidence.phase === "ACTIVE" ? "ZONE TIME" : "TARGET"}</span><strong>{formatDuration(evidence.elapsedSeconds ?? target)}</strong>{evidence.phase === "ACTIVE" && <small>/ {formatDuration(target)}</small>}</div>
+                    <div><span>{evidence.phase === "ACTIVE" ? "ZONE TIME" : "TARGET"}</span><strong>{evidence.phase === "ACTIVE" && evidence.uncertain ? "—" : formatDuration(evidence.elapsedSeconds ?? target)}</strong>{evidence.phase === "ACTIVE" && <small>/ {formatDuration(target)}</small>}</div>
                   </section>;
                 })()}
 
@@ -1537,7 +1595,7 @@ export default function NavigatorApp() {
                   </section>
                 ) : (
                   <section className={`turn-card rally-primary ${!routeReliable ? "unreliable" : ""}`}>
-                    <div className="turn-meta"><span>{turnActive ? "UPCOMING TURN" : "CONTINUE"}</span></div>
+                    <div className="turn-meta"><span>{turnActive ? "UPCOMING TURN" : "CONTINUE"}</span>{turnActive && upcomingTurn && <b>{upcomingTurn.confidence} CONFIDENCE</b>}</div>
                     <div className="turn-main"><div className="turn-arrow">{turnArrow}</div><div><strong>{turnActive && upcomingTurn ? `${upcomingTurn.severity} ${upcomingTurn.direction}` : "CONTINUE"}</strong><b>{!routeReliable ? "DISTANCE UNRELIABLE" : upcomingTurn ? formatDistance(Math.max(0, turnDistance || 0)) : "ROUTE COMPLETE"}</b></div></div>
                   </section>
                 )}

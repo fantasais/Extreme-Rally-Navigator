@@ -16,14 +16,15 @@ import {
   markerTitle,
   recceQuality,
   safeRecceFileName,
+  usableRecceFix,
 } from "./core/recce";
+import { RecceWriteQueue } from "./core/recce-writer";
 import {
-  appendRecceFix,
+  persistRecceUpdate,
   getRecceFixes,
   listRecces,
   pauseInterruptedRecces,
   removeRecce,
-  saveRecceSession,
 } from "./core/storage";
 import type {
   RawFix,
@@ -128,11 +129,15 @@ export default function RecceRecorder({
   const segmentRef = useRef(0);
   const lastAcceptedTimestampRef = useRef<number | undefined>(undefined);
   const rejectedSinceAcceptedRef = useRef(false);
-  const writeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const writerRef = useRef(new RecceWriteQueue(persistRecceUpdate));
 
   const refreshSessions = useCallback(async () => {
     setSessions(await listRecces());
   }, []);
+
+  const runAction = (action: () => Promise<unknown>) => {
+    void action().catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -216,18 +221,14 @@ export default function RecceRecorder({
       if (endHoldRef.current !== null) window.clearTimeout(endHoldRef.current);
       const current = activeRef.current;
       if (current?.status === "RECORDING") {
-        void saveRecceSession({ ...current, status: "PAUSED", updatedAt: Date.now() });
+        void writerRef.current.write({ ...current, status: "PAUSED", updatedAt: Date.now() }).catch(() => undefined);
       }
     },
     [],
   );
 
   const queueWrite = (entry: RecceFix, session: RecceSession) => {
-    writeChainRef.current = writeChainRef.current
-      .then(async () => {
-        await appendRecceFix(entry);
-        await saveRecceSession(session);
-      })
+    void writerRef.current.write(session, entry)
       .catch((reason) => {
         setError(`Recorder storage failed: ${reason instanceof Error ? reason.message : String(reason)}`);
       });
@@ -236,7 +237,7 @@ export default function RecceRecorder({
   const setAndSaveActive = (session: RecceSession) => {
     activeRef.current = session;
     setActive(session);
-    void saveRecceSession(session).catch((reason) =>
+    void writerRef.current.write(session).catch((reason) =>
       setError(`Could not save recce: ${reason instanceof Error ? reason.message : String(reason)}`),
     );
   };
@@ -346,7 +347,7 @@ export default function RecceRecorder({
         ...processed,
         altitudeM: entry.altitudeM,
       });
-    }
+    } else setLastUsableFix(null);
     queueWrite(entry, next);
   };
 
@@ -383,6 +384,7 @@ export default function RecceRecorder({
     watchRef.current = navigator.geolocation.watchPosition(
       processPosition,
       (gpsError) => {
+        setLastUsableFix(null);
         setGpsStatus("ERROR");
         setError(`GPS ${gpsError.code}: ${gpsError.message}`);
       },
@@ -406,13 +408,13 @@ export default function RecceRecorder({
       segmentCount: 0,
       markers: [],
     };
-    await saveRecceSession(session);
+    await writerRef.current.write(session);
     await startRecording(session, []);
   };
 
   const openReview = async (session: RecceSession) => {
     stopGps();
-    await writeChainRef.current;
+    await writerRef.current.flush();
     const stored = await getRecceFixes(session.id);
     activeRef.current = session;
     setActive(session);
@@ -435,8 +437,8 @@ export default function RecceRecorder({
     };
     activeRef.current = next;
     setActive(next);
-    await writeChainRef.current;
-    await saveRecceSession(next);
+    await writerRef.current.write(next);
+    await writerRef.current.flush();
     const stored = await getRecceFixes(next.id);
     setFixes(stored);
     setScreen("REVIEW");
@@ -450,8 +452,8 @@ export default function RecceRecorder({
   ) => {
     const current = activeRef.current;
     const fix = lastUsableFix;
-    if (!current || !fix) {
-      setError("Wait for an accurate GPS fix before marking a point");
+    if (!current || current.status !== "RECORDING" || !fix || gpsStatus !== "READY" || !usableRecceFix(fix, Date.now())) {
+      setError("Wait for a fresh, accurate GPS fix before marking a point");
       return;
     }
     const marker: RecceMarker = {
@@ -517,7 +519,7 @@ export default function RecceRecorder({
     const current = activeRef.current;
     if (!current) return;
     try {
-      await writeChainRef.current;
+      await writerRef.current.flush();
       const stored = await getRecceFixes(current.id);
       const gpx = buildRecceGpx(current, stored);
       const imported = await onImportGpx(gpx, safeRecceFileName(current.name));
@@ -534,7 +536,7 @@ export default function RecceRecorder({
     const current = activeRef.current;
     if (!current) return;
     try {
-      await writeChainRef.current;
+      await writerRef.current.flush();
       const stored = await getRecceFixes(current.id);
       const gpx = buildRecceGpx(current, stored);
       const url = URL.createObjectURL(new Blob([gpx], { type: "application/gpx+xml" }));
@@ -567,7 +569,7 @@ export default function RecceRecorder({
     endHoldRef.current = window.setTimeout(() => {
       endHoldRef.current = null;
       setEndHoldActive(false);
-      void pauseRecording(true);
+      runAction(() => pauseRecording(true));
     }, 1_000);
   };
 
@@ -583,6 +585,7 @@ export default function RecceRecorder({
     () => active ? recceQuality(active, fixes) : null,
     [active, fixes],
   );
+  const canMark = active?.status === "RECORDING" && gpsStatus === "READY" && usableRecceFix(lastUsableFix, now);
   const elapsed = active
     ? (active.finishedAt || now) - active.startedAt
     : 0;
@@ -597,7 +600,7 @@ export default function RecceRecorder({
         <button
           onClick={() => {
             if (active?.status === "RECORDING") {
-              void pauseRecording(false);
+              runAction(() => pauseRecording(false));
             } else {
               onClose();
             }
@@ -621,7 +624,7 @@ export default function RecceRecorder({
                 ROUTE NAME
                 <input value={newName} onChange={(event) => setNewName(event.target.value)} />
               </label>
-              <button className="recce-primary" onClick={() => void createRecce()}>START NEW RECCE</button>
+              <button className="recce-primary" onClick={() => runAction(createRecce)}>START NEW RECCE</button>
             </section>
 
             <section className="recce-history-card">
@@ -639,12 +642,12 @@ export default function RecceRecorder({
                     <b>{session.status} · {(session.acceptedDistanceM / 1_000).toFixed(2)} km · {session.markers.length} markers</b>
                   </div>
                   <div>
-                    <button onClick={() => void openReview(session)}>REVIEW</button>
+                    <button onClick={() => runAction(() => openReview(session))}>REVIEW</button>
                     {session.status !== "FINISHED" ? (
-                      <button className="recce-resume" onClick={async () => {
+                      <button className="recce-resume" onClick={() => runAction(async () => {
                         const stored = await getRecceFixes(session.id);
                         await startRecording(session, stored);
-                      }}>RESUME</button>
+                      })}>RESUME</button>
                     ) : null}
                     <button className="recce-danger" onClick={() => void deleteSession(session)}>DELETE</button>
                   </div>
@@ -678,20 +681,20 @@ export default function RecceRecorder({
                 <button disabled={!active.markers.length} onClick={undoMarker}>UNDO</button>
               </div>
               <div className="recce-quick-markers">
-                <button disabled={!lastUsableFix} onClick={() => addMarker("TURN", "LEFT")}>↰<span>LEFT</span></button>
-                <button disabled={!lastUsableFix} onClick={() => addMarker("TURN", "RIGHT")}>↱<span>RIGHT</span></button>
-                <button disabled={!lastUsableFix} onClick={() => addMarker("CAUTION")}>!<span>CAUTION</span></button>
+                <button disabled={!canMark} onClick={() => addMarker("TURN", "LEFT")}>↰<span>LEFT</span></button>
+                <button disabled={!canMark} onClick={() => addMarker("TURN", "RIGHT")}>↱<span>RIGHT</span></button>
+                <button disabled={!canMark} onClick={() => addMarker("CAUTION")}>!<span>CAUTION</span></button>
                 <button onClick={() => setMoreMarkers((value) => !value)}>+<span>MORE</span></button>
               </div>
               {moreMarkers ? (
                 <div className="recce-more-markers">
-                  <button disabled={!lastUsableFix} onClick={() => addMarker("START")}>SS START</button>
-                  <button disabled={!lastUsableFix} onClick={() => addMarker("CREST")}>CREST</button>
-                  <button disabled={!lastUsableFix} onClick={() => addMarker("JUNCTION")}>JUNCTION</button>
-                  <button disabled={!lastUsableFix} onClick={() => addMarker("DZ")}>DZ</button>
-                  <button disabled={!lastUsableFix} onClick={() => addMarker("FZ")}>FZ</button>
-                  <button disabled={!lastUsableFix} onClick={() => addMarker("FINISH")}>SS FINISH</button>
-                  <button disabled={!lastUsableFix} onClick={() => addMarker("NOTE")}>NOTE</button>
+                  <button disabled={!canMark} onClick={() => addMarker("START")}>SS START</button>
+                  <button disabled={!canMark} onClick={() => addMarker("CREST")}>CREST</button>
+                  <button disabled={!canMark} onClick={() => addMarker("JUNCTION")}>JUNCTION</button>
+                  <button disabled={!canMark} onClick={() => addMarker("DZ")}>DZ</button>
+                  <button disabled={!canMark} onClick={() => addMarker("FZ")}>FZ</button>
+                  <button disabled={!canMark} onClick={() => addMarker("FINISH")}>SS FINISH</button>
+                  <button disabled={!canMark} onClick={() => addMarker("NOTE")}>NOTE</button>
                 </div>
               ) : null}
               <div className="recce-last-marker">
@@ -701,7 +704,7 @@ export default function RecceRecorder({
             </section>
 
             <div className="recce-record-actions">
-              <button onClick={() => void pauseRecording(false)}>PAUSE & REVIEW</button>
+              <button onClick={() => runAction(() => pauseRecording(false))}>PAUSE & REVIEW</button>
               <button
                 className={endHoldActive ? "holding" : ""}
                 onPointerDown={beginEndHold}
@@ -805,7 +808,7 @@ export default function RecceRecorder({
                 {active.savedRouteId ? "SAVED TO NAVIGATOR" : "SAVE TO NAVIGATOR"}
               </button>
               <button disabled={!quality.ready} onClick={() => void exportGpx()}>EXPORT GPX</button>
-              <button onClick={() => void startRecording(active, fixes)}>RESUME RECORDING</button>
+              <button onClick={() => runAction(() => startRecording(active, fixes))}>RESUME RECORDING</button>
               <button onClick={() => {
                 setActive(null);
                 activeRef.current = null;

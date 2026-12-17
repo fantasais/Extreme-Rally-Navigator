@@ -168,6 +168,7 @@ export type NavigationEventProgress = {
 export type NavigationState = {
   events: Record<string, NavigationEventProgress>;
   lastReliableDistance?: number;
+  lastReliableTimestamp?: number;
   instructionCursor: number;
   initialised: boolean;
   transitions: string[];
