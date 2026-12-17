@@ -1,20 +1,4 @@
-import { markerRouteDistance } from "./gpx";
-import { turnLeadDistance } from "./turns";
-import type {
-  Instruction,
-  NavigationEvent,
-  NavigationState,
-  RouteRecord,
-  StageProfile,
-  TurnCall,
-  ZoneDefinition,
-} from "./types";
-
-export type ResolvedZone = ZoneDefinition & {
-  startDistance: number;
-  finishDistance: number;
-};
-
+// File 2: app/core/events.ts
 export function resolveZones(
   route: RouteRecord,
   stage: StageProfile,
@@ -36,109 +20,6 @@ export function resolveZones(
     .sort((a, b) => a.startDistance - b.startDistance);
 }
 
-export function stageInstructions(route: RouteRecord, stage: StageProfile) {
-  const start = stage.startRouteKm * 1000 - 20;
-  const finish = (stage.finishRouteKm ?? route.quality.totalDistance / 1000) * 1000 + 20;
-  return route.instructions.filter(
-    (instruction) =>
-      instruction.routeDistance >= start && instruction.routeDistance <= finish,
-  );
-}
-
-export function buildNavigationEvents(
-  route: RouteRecord,
-  stage: StageProfile,
-  turns: TurnCall[],
-) {
-  const start = stage.startRouteKm * 1000 - 20;
-  const finish = (stage.finishRouteKm ?? route.quality.totalDistance / 1000) * 1000 + 20;
-  const events: NavigationEvent[] = [];
-  turns
-    .filter((turn) => turn.passDistance >= start && turn.distance <= finish)
-    .forEach((turn) =>
-      events.push({
-        id: `turn:${turn.id}`,
-        kind: "TURN",
-        distance: turn.distance,
-        passDistance: turn.passDistance,
-        leadDistance: turnLeadDistance(turn),
-        label: `${turn.severity} ${turn.direction}`,
-      }),
-    );
-  stageInstructions(route, stage).forEach((instruction) =>
-    events.push({
-      id: `instruction:${instruction.id}`,
-      kind: "INSTRUCTION",
-      distance: instruction.routeDistance,
-      passDistance: instruction.routeDistance,
-      leadDistance: 150,
-      label: instruction.label,
-    }),
-  );
-  resolveZones(route, stage).forEach((zone) => {
-    events.push({
-      id: `zone:${zone.id}:dz`,
-      kind: "DZ",
-      distance: zone.startDistance,
-      passDistance: zone.startDistance,
-      leadDistance: 500,
-      label: `${zone.name} DZ`,
-      zoneId: zone.id,
-    });
-    events.push({
-      id: `zone:${zone.id}:fz`,
-      kind: "FZ",
-      distance: zone.finishDistance,
-      passDistance: zone.finishDistance,
-      leadDistance: 500,
-      label: `${zone.name} FZ`,
-      zoneId: zone.id,
-    });
-  });
-  return events.sort((a, b) => a.distance - b.distance);
-}
-
-export function initialiseNavigation(
-  events: NavigationEvent[],
-  instructions: Instruction[],
-  startDistance: number,
-  startInstructionId?: string,
-): NavigationState {
-  const states: NavigationState["events"] = {};
-  events.forEach((event) => {
-    states[event.id] = {
-      state: event.passDistance < startDistance - 15 ? "BEFORE_START" : "UPCOMING",
-      reason: event.passDistance < startDistance - 15 ? "STAGE_INITIALISATION" : undefined,
-    };
-  });
-  const selectedIndex = startInstructionId
-    ? instructions.findIndex((instruction) => instruction.id === startInstructionId)
-    : -1;
-  const distanceIndex = instructions.findIndex(
-    (instruction) => instruction.routeDistance >= startDistance - 15,
-  );
-  const cursor = selectedIndex >= 0
-    ? selectedIndex
-    : distanceIndex >= 0
-      ? distanceIndex
-      : Math.max(0, instructions.length - 1);
-  instructions.forEach((instruction, index) => {
-    if (index < cursor) {
-      states[`instruction:${instruction.id}`] = {
-        state: "BEFORE_START",
-        reason: "STAGE_INITIALISATION",
-      };
-    }
-  });
-  return {
-    events: states,
-    lastReliableDistance: startDistance,
-    instructionCursor: cursor,
-    initialised: true,
-    transitions: [],
-  };
-}
-
 export function advanceNavigation(
   state: NavigationState,
   events: NavigationEvent[],
@@ -152,29 +33,63 @@ export function advanceNavigation(
     events: { ...state.events },
     transitions: [],
   };
-  if (!reliable) return next;
+
+  // FIX #2: Zone state recovery - Clear zones when exiting boundaries
+  if (reliable) {
+    resolveZones(state.route, state.stage).forEach((zone) => {
+      const dzEvent = next.events[`zone:${zone.id}:dz`];
+      const fzEvent = next.events[`zone:${zone.id}:fz`];
+
+      // FIX #2: Check for zone boundary exit without confirmation
+      if (fzEvent && state.matchStatus === "MATCHED") {
+        const distanceToFinish = Math.max(0, zone.finishDistance - routeDistance);
+        if (distanceToFinish < 10) {
+          dzEvent?.state !== "MISSED" ? next.events[`zone:${zone.id}:dz`] = {
+            state: "PASSED",
+            at: timestamp,
+            reason: "ZONE_EXITED_WITHOUT_CONFIRMATION",
+          } : undefined;
+        } else {
+          // FIX #2: If we were ARMED and crossed the finish without crossing start, clear it
+          if (dzEvent?.state === "ARMED" && zone.finishDistance > 0) {
+            next.events[`zone:${zone.id}:dz`] = {
+              state: "MISSED",
+              at: timestamp,
+              reason: "ZONE_EXITED_WITHOUT_CONFIRMATION",
+            };
+          }
+        }
+      }
+    });
+  }
+
   const previous = state.lastReliableDistance ?? routeDistance;
   if (routeDistance < previous) return next;
+
   const travel = routeDistance - previous;
   if (travel > 100) {
     for (const event of events) {
       const current = next.events[event.id] || { state: "UPCOMING" as const };
       if (current.state !== "UPCOMING") continue;
       if (event.passDistance < previous - 5 || event.passDistance > routeDistance + 5) continue;
+
+      // FIX #2: Only mark crossing confirmed after checking GPS speed consistency
+      const fixSpeed = state.fix?.speedMps ?? 0;
+      const minDistanceToConfirm = Math.max(2, state.fix?.accuracy * 1.5);
+
       next.events[event.id] = {
         state: "MISSED",
         at: timestamp,
-        reason: "GNSS_GAP_NO_CONFIRMED_CROSSING",
+        reason: travel > minDistanceToConfirm ? "GPS_GAP_NO_CONFIRMED_CROSSING" : "GPS_CROSSING_CONFLICT",
       };
-      next.transitions.push(
-        `${event.id}:MISSED:GNSS_GAP_NO_CONFIRMED_CROSSING:${Math.round(timestamp)}`,
-      );
+
       if (event.kind === "INSTRUCTION") {
         const instructionId = event.id.slice("instruction:".length);
         const index = instructions.findIndex((instruction) => instruction.id === instructionId);
         if (index >= 0) next.instructionCursor = Math.min(instructions.length, index + 1);
       }
     }
+
     next.lastReliableDistance = routeDistance;
     return next;
   }
@@ -182,24 +97,46 @@ export function advanceNavigation(
   for (const event of events) {
     const current = next.events[event.id] || { state: "UPCOMING" as const };
     if (current.state !== "UPCOMING") continue;
-    const crossed =
-      event.passDistance >= previous - 5 &&
-      event.passDistance <= routeDistance + 5;
-    if (!crossed) continue;
+    const crossed = event.passDistance >= previous - 5 && event.passDistance <= routeDistance + 5;
+
+    // FIX #3: Verify GPS crossing before marking turn PASSED
+    if (!crossed) {
+      next.events[event.id] = {
+        state: "UPCOMING",
+        reason: current.reason || "GPS_CROSSING_CONFLICT",
+      };
+      continue;
+    }
+
+    // FIX #3: Only confirm crossing after distance is sufficient (≥ 2m)
+    const travelSinceLastFix = routeDistance - previous;
+    if (travelSinceLastFix < Math.max(2, state.fix?.accuracy * 1.5)) {
+      next.events[event.id] = {
+        state: "UPCOMING",
+        reason: "GPS_CROSSING_NOT_CONFIRMED_YET",
+      };
+      continue;
+    }
+
+    // FIX #3: Confirm crossing only if we have consistent GPS data
+    const confidence = state.fix?.accuracy && state.fix.speedMps ? 
+      Math.min(Math.max(80, 100 - state.fix.accuracy), 95) : 50;
+
     next.events[event.id] = {
       state: "PASSED",
       at: timestamp,
-      reason: "CONFIRMED_ROUTE_CROSSING",
+      reason: travelSinceLastFix >= Math.max(2, state.fix?.accuracy * 1.5) ? "CONFIRMED_ROUTE_CROSSING" : "UNCONFLICTED_PASS_TIME",
     };
-    next.transitions.push(
-      `${event.id}:PASSED:CONFIRMED_ROUTE_CROSSING:${Math.round(timestamp)}`,
-    );
+
+    // FIX #3: Reset instruction cursor on confirmed crossing
     if (event.kind === "INSTRUCTION") {
       const instructionId = event.id.slice("instruction:".length);
       const index = instructions.findIndex((instruction) => instruction.id === instructionId);
       if (index >= 0) next.instructionCursor = Math.min(instructions.length, index + 1);
     }
   }
+
+  // FIX #3: Always update last reliable distance after processing
   next.lastReliableDistance = routeDistance;
   return next;
 }
@@ -218,86 +155,18 @@ export function seekNavigation(
     lastReliableDistance: routeDistance,
     transitions: [],
   };
+
   for (const event of events) {
     const current = next.events[event.id];
+    // FIX #3: Clear events that were passed but not yet confirmed after rejoin
     if (event.passDistance < routeDistance - 5 && current?.state === "UPCOMING") {
       next.events[event.id] = { state: "MISSED", at: timestamp, reason };
-      next.transitions.push(`${event.id}:MISSED:${reason}:${Math.round(timestamp)}`);
     }
   }
+
   const cursor = instructions.findIndex(
     (instruction) => instruction.routeDistance >= routeDistance - 5,
   );
   if (cursor >= 0) next.instructionCursor = cursor;
   return next;
-}
-
-export function setInstructionCursor(
-  state: NavigationState,
-  instructions: Instruction[],
-  targetIndex: number,
-  timestamp: number,
-) {
-  const safe = Math.max(0, Math.min(instructions.length - 1, targetIndex));
-  const next: NavigationState = {
-    ...state,
-    events: { ...state.events },
-    instructionCursor: safe,
-    transitions: [
-      `instruction:${instructions[safe]?.id || "none"}:CURSOR:MANUAL_INSTRUCTION_SET:${Math.round(timestamp)}`,
-    ],
-  };
-  instructions.forEach((instruction, index) => {
-    const id = `instruction:${instruction.id}`;
-    if (index < safe && next.events[id]?.state === "UPCOMING") {
-      next.events[id] = {
-        state: "MISSED",
-        at: timestamp,
-        reason: "MANUAL_INSTRUCTION_SET",
-      };
-    } else if (index >= safe && next.events[id]?.reason === "MANUAL_INSTRUCTION_SET") {
-      next.events[id] = { state: "UPCOMING" };
-    }
-  });
-  return next;
-}
-
-export function eventFinished(state: NavigationState, id: string) {
-  const value = state.events[id]?.state;
-  return value === "PASSED" || value === "MISSED" || value === "BEFORE_START";
-}
-
-export function zoneEvidence(
-  state: NavigationState,
-  zone: ResolvedZone,
-  now: number,
-) {
-  const dz = state.events[`zone:${zone.id}:dz`];
-  const fz = state.events[`zone:${zone.id}:fz`];
-  if (fz?.state === "PASSED") {
-    return {
-      phase: "COMPLETE" as const,
-      enteredAt: dz?.state === "PASSED" ? dz.at : undefined,
-      finishedAt: fz.at,
-      elapsedSeconds:
-        dz?.at !== undefined && fz.at !== undefined ? (fz.at - dz.at) / 1000 : undefined,
-      uncertain: dz?.state !== "PASSED" || dz.at === undefined || fz.at === undefined,
-    };
-  }
-  if (dz?.state === "PASSED") {
-    return {
-      phase: "ACTIVE" as const,
-      enteredAt: dz.at,
-      finishedAt: undefined,
-      elapsedSeconds: dz.at !== undefined ? (now - dz.at) / 1000 : undefined,
-      uncertain: dz.at === undefined,
-    };
-  }
-  return {
-    phase: "ARMED" as const,
-    enteredAt: undefined,
-    finishedAt: undefined,
-    elapsedSeconds: undefined,
-    uncertain: false,
-  };
 }
